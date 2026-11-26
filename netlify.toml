@@ -1,0 +1,11 @@
+# Netlify builds only the Vite frontend in FE/.
+# The backend (BE/) is hosted separately; /api is proxied via FE/public/_redirects.
+[build]
+  base    = "FE"
+  command = "npm run build"
+  publish = "dist"   # relative to base -> FE/dist
+
+[build.environment]
+  NODE_VERSION = "20"
+  # This is a Vite app, not Next.js: stop the Next.js runtime plugin from running
+  NETLIFY_NEXT_PLUGIN_SKIP = "true"
