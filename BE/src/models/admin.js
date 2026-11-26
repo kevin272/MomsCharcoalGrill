@@ -47,6 +47,7 @@ const AdminSchema = new mongoose.Schema({
       'manage-careers',
       'manage-contacts',
       'manage-admins',
+      'manage-messages',
       'view-analytics'
     ]
   }],
@@ -67,6 +68,11 @@ const AdminSchema = new mongoose.Schema({
   },
   lockUntil: {
     type: Date
+  },
+  // Incremented on logout / password change to revoke previously issued JWTs
+  tokenVersion: {
+    type: Number,
+    default: 0
   },
   passwordResetToken: String,
   passwordResetExpires: Date,
@@ -104,7 +110,7 @@ AdminSchema.pre('save', async function(next) {
 // Method to compare password
 AdminSchema.methods.comparePassword = async function(candidatePassword) {
   if (this.isLocked) {
-    throw new Error('Account is temporarily locked');
+    throw new Error('Too many failed attempts. Please try again later.');
   }
   
   const isMatch = await bcrypt.compare(candidatePassword, this.password);
@@ -112,9 +118,12 @@ AdminSchema.methods.comparePassword = async function(candidatePassword) {
   if (!isMatch) {
     this.loginAttempts += 1;
     
-    // Lock account after 5 failed attempts for 2 hours
-    if (this.loginAttempts >= 5) {
-      this.lockUntil = Date.now() + 2 * 60 * 60 * 1000; // 2 hours
+    // Lock account after 10 failed attempts for 15 minutes. Kept short so an
+    // attacker can't lock the real admin out for long; per-IP rate limiting
+    // on the login route does the main brute-force protection.
+    if (this.loginAttempts >= 10) {
+      this.loginAttempts = 0;
+      this.lockUntil = Date.now() + 15 * 60 * 1000;
     }
     
     await this.save();
@@ -147,6 +156,7 @@ AdminSchema.methods.toSafeObject = function() {
   delete adminObject.passwordResetExpires;
   delete adminObject.loginAttempts;
   delete adminObject.lockUntil;
+  delete adminObject.tokenVersion;
   return adminObject;
 };
 

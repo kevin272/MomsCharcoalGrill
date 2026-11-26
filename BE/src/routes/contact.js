@@ -1,16 +1,26 @@
 const express = require("express");
 const router = express.Router();
 const Contact = require("../models/ContactMessage");
-const { authenticateToken, requirePermission } = require("../middlewares/auth");
+const { authenticateToken, requirePermission, publicSubmitRateLimit } = require("../middlewares/auth");
+
+const clean = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 const { sendResponse, sendError } = require("../utils/response");
 
 // ✅ Public: Submit contact form
-router.post("/", async (req, res) => {
+router.post("/", publicSubmitRateLimit, async (req, res) => {
   try {
-    const { name, email, number, subject, message } = req.body;
+    const name = clean(req.body?.name, 200);
+    const email = clean(req.body?.email, 254);
+    const number = clean(req.body?.number, 50);
+    const subject = clean(req.body?.subject, 300);
+    const message = clean(req.body?.message, 5000);
 
     if (!name || !email || !subject || !message) {
       return sendError(res, 400, "All required fields must be filled.");
+    }
+    if (!EMAIL_RE.test(email)) {
+      return sendError(res, 400, "Please enter a valid email address.");
     }
 
     const contact = new Contact({
@@ -22,7 +32,7 @@ router.post("/", async (req, res) => {
     });
 
     await contact.save();
-    sendResponse(res, contact, "Message submitted successfully", 201);
+    sendResponse(res, { id: contact._id }, "Message submitted successfully", 201);
   } catch (err) {
     sendError(res, 500, "Error submitting message", err.message);
   }

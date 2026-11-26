@@ -11,6 +11,16 @@ const {
   sendOrderPaid,
   sendOrderCompleted,
 } = require('../utils/mailer');
+const { authenticateToken, publicSubmitRateLimit } = require('../middlewares/auth');
+
+const ORDER_STATUSES = Order.schema.path('status')?.enumValues || [];
+const MAX_ITEMS = 100;
+const MAX_QTY = 1000;
+const MAX_UNIT_PRICE = 10000;
+
+const str = (v, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const isObjectId = (v) => typeof v === 'string' && mongoose.Types.ObjectId.isValid(v);
+const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
 
 const DELIVERY_FEE_KEY = 'deliveryFee';
 const DEFAULT_DELIVERY_FEE = 50;
@@ -36,7 +46,7 @@ async function getDeliveryFee() {
 }
 
 // -------------------- LIST --------------------
-router.get('/', async (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(parseInt(req.query.limit) || 20, 100);
@@ -54,7 +64,7 @@ router.get('/', async (req, res) => {
 });
 
 // -------------------- GET ONE --------------------
-router.get('/:id', async (req, res) => {
+router.get('/:id', authenticateToken, async (req, res) => {
   try {
     const item = await Order.findById(req.params.id);
     if (!item) return res.status(404).json({ success: false, message: 'Not found' });
@@ -65,9 +75,11 @@ router.get('/:id', async (req, res) => {
 });
 
 // -------------------- CREATE --------------------
-router.post('/', async (req, res) => {
+// Admin-only manual order creation. Public customers use /checkout.
+router.post('/', authenticateToken, async (req, res) => {
   try {
-    const item = await Order.create(req.body);
+    const { items, customer, paymentMode, notes, totals, delivery, status } = req.body || {};
+    const item = await Order.create({ items, customer, paymentMode, notes, totals, delivery, status });
     res.status(201).json({ success: true, data: item });
   } catch (e) {
     res.status(400).json({ success: false, message: e.message });
@@ -75,13 +87,23 @@ router.post('/', async (req, res) => {
 });
 
 // -------------------- UPDATE + EMAIL HOOKS --------------------
-router.put('/:id', async (req, res) => {
+router.put('/:id', authenticateToken, async (req, res) => {
   try {
     const current = await Order.findById(req.params.id);
     if (!current) return res.status(404).json({ success: false, message: 'Not found' });
 
+    // Admins may only change workflow fields, never customer details or prices
+    const update = {};
+    if (req.body?.status !== undefined) {
+      if (typeof req.body.status !== 'string' || (ORDER_STATUSES.length && !ORDER_STATUSES.includes(req.body.status))) {
+        return res.status(400).json({ success: false, message: 'Invalid status' });
+      }
+      update.status = req.body.status;
+    }
+    if (req.body?.notes !== undefined) update.notes = str(req.body.notes, 2000);
+
     const prevStatus = current.status;
-    const next = await Order.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const next = await Order.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true });
 
     // Email triggers on status transitions
     if (prevStatus !== next.status) {
@@ -101,7 +123,7 @@ router.put('/:id', async (req, res) => {
 });
 
 // -------------------- DELETE --------------------
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', authenticateToken, async (req, res) => {
   try {
     const item = await Order.findByIdAndDelete(req.params.id);
     if (!item) return res.status(404).json({ success: false, message: 'Not found' });
@@ -112,14 +134,21 @@ router.delete('/:id', async (req, res) => {
 });
 
 // -------------------- CHECKOUT + RECEIPT EMAIL --------------------
-router.post('/checkout', async (req, res) => {
+router.post('/checkout', publicSubmitRateLimit, async (req, res) => {
   try {
     const { items = [], customer, paymentMode = 'COD', notes = '', delivery: deliveryInput } = req.body || {};
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ success: false, message: 'No items provided' });
     }
-    if (!customer || !customer.name || !customer.phone) {
+    if (items.length > MAX_ITEMS) {
+      return res.status(400).json({ success: false, message: 'Too many items in one order' });
+    }
+    if (!customer || !str(customer.name) || !str(customer.phone)) {
       return res.status(400).json({ success: false, message: 'Customer details are required' });
+    }
+    const customerEmail = str(customer.email, 254);
+    if (customerEmail && !EMAIL_RE.test(customerEmail)) {
+      return res.status(400).json({ success: false, message: 'Invalid email address' });
     }
 
     // Normalize/sanitize paymentMode into a valid string
@@ -138,19 +167,25 @@ router.post('/checkout', async (req, res) => {
     const orderItems = [];
     let subtotal = 0;
     for (const item of items) {
+      if (!item || typeof item !== 'object') {
+        return res.status(400).json({ success: false, message: 'Invalid item' });
+      }
       const qty = Math.max(parseInt(item.qty) || 1, 1);
+      if (qty > MAX_QTY) {
+        return res.status(400).json({ success: false, message: 'Quantity too large' });
+      }
       let menuItemId, name, price, image = '';
-      const extra = item.extra || item.selection || '';
+      const extra = str(item.extra || item.selection || '', 2000);
       const rawSelections = Array.isArray(item.items) ? item.items : (Array.isArray(item.selectedItems) ? item.selectedItems : []);
 
       const selections = rawSelections.map((sel, idx) => {
         const sQty = Math.max(parseInt(sel.qty || sel.quantity || 0) || 0, 0);
         const extras = Array.isArray(sel.extras) ? sel.extras.filter(Boolean).map(String) : [];
         return {
-          menuItem: sel.menuItem || sel.id || undefined,
-          name: sel.name || `Item ${idx + 1}`,
-          qty: sQty,
-          extras,
+          menuItem: isObjectId(sel.menuItem) ? sel.menuItem : (isObjectId(sel.id) ? sel.id : undefined),
+          name: str(sel.name, 200) || `Item ${idx + 1}`,
+          qty: Math.min(sQty, MAX_QTY),
+          extras: extras.slice(0, 20).map((e) => e.slice(0, 100)),
         };
       });
       const selectionSummary = selections.length
@@ -160,17 +195,20 @@ router.post('/checkout', async (req, res) => {
           }).join(' | ')
         : extra;
 
-      if (item.menuItem) {
-        const doc = await MenuItem.findById(item.menuItem);
-        if (doc) {
-          menuItemId = doc._id; name = doc.name; price = doc.price; image = doc.image || '';
-        } else {
-          menuItemId = new mongoose.Types.ObjectId();
-          name = item.name || ''; price = Number(item.price) || 0; image = item.image || '';
-        }
+      const doc = isObjectId(item.menuItem) ? await MenuItem.findById(item.menuItem) : null;
+      if (doc) {
+        // Trusted: price comes from the database, not the browser
+        menuItemId = doc._id; name = doc.name; price = Number(doc.price) || 0; image = doc.image || '';
       } else {
+        // Items without a DB record (catering packages, static hot dishes). Their
+        // price still comes from the client, so bound it; staff confirm before payment.
+        price = Number(item.price);
+        if (!Number.isFinite(price) || price < 0 || price > MAX_UNIT_PRICE) {
+          return res.status(400).json({ success: false, message: 'Invalid item price' });
+        }
         menuItemId = new mongoose.Types.ObjectId();
-        name = item.name || ''; price = Number(item.price) || 0; image = item.image || '';
+        name = str(item.name, 200); image = str(item.image, 1000);
+        if (!name) return res.status(400).json({ success: false, message: 'Item name is required' });
       }
 
       subtotal += price * qty;
@@ -184,10 +222,10 @@ router.post('/checkout', async (req, res) => {
     const totals = { subtotal, gst, delivery: deliveryFee, grandTotal };
 
     const customerDoc = {
-      name: customer.name,
-      phone: customer.phone,
-      email: customer.email || '',
-      address: customer.address || '',
+      name: str(customer.name, 200),
+      phone: str(customer.phone, 50),
+      email: customerEmail,
+      address: str(customer.address, 500),
     };
 
     const order = await Order.create({
@@ -196,7 +234,7 @@ router.post('/checkout', async (req, res) => {
       delivery: { method: deliveryMethod },
       paymentMode: safePaymentMode, // ✅ string, not a schema object
       totals,
-      notes: notes || '',
+      notes: str(notes, 2000),
       status: 'new',
     });
 
@@ -205,7 +243,7 @@ router.post('/checkout', async (req, res) => {
     res.status(201).json({ success: true, data: order });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ success: false, message: err.message || 'Unable to checkout' });
+    res.status(500).json({ success: false, message: 'Unable to checkout' });
   }
 });
 

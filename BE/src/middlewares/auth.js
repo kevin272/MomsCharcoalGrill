@@ -1,16 +1,22 @@
 const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
 const Admin = require('../models/admin');
 const { sendError } = require('../utils/response');
+const { getSecret } = require('../utils/secrets');
 
-// JWT secret from environment or default
-const JWT_SECRET = process.env.JWT_SECRET || 'your-super-secret-jwt-key-change-in-production';
-const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '24h';
+const JWT_SECRET = getSecret('JWT_SECRET');
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '8h';
 
 /**
- * Generate JWT token for admin
+ * Generate JWT token for admin. `v` is the admin's tokenVersion; bumping it
+ * (logout, password change/reset) invalidates every token issued before.
  */
-const generateToken = (adminId) => {
-  return jwt.sign({ adminId }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+const generateToken = (admin) => {
+  return jwt.sign(
+    { adminId: admin._id.toString(), v: admin.tokenVersion || 0 },
+    JWT_SECRET,
+    { expiresIn: JWT_EXPIRES_IN, algorithm: 'HS256' }
+  );
 };
 
 /**
@@ -18,39 +24,45 @@ const generateToken = (adminId) => {
  */
 const authenticateToken = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader && authHeader.split(' ')[1]; // Bearer TOKEN
-    
-    if (!token) {
+    const authHeader = req.headers.authorization || '';
+    const [scheme, token] = authHeader.split(' ');
+
+    if (scheme !== 'Bearer' || !token) {
       return sendError(res, 401, 'Access token required');
     }
-    
-    const decoded = jwt.verify(token, JWT_SECRET);
+
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
     const admin = await Admin.findById(decoded.adminId).select('-password');
-    
-    if (!admin) {
-      return sendError(res, 401, 'Invalid token - admin not found');
+
+    if (!admin || !admin.isActive) {
+      return sendError(res, 401, 'Invalid token');
     }
-    
-    if (!admin.isActive) {
-      return sendError(res, 401, 'Account is deactivated');
+
+    if ((decoded.v || 0) !== (admin.tokenVersion || 0)) {
+      return sendError(res, 401, 'Token has been revoked');
     }
-    
+
     if (admin.isLocked) {
       return sendError(res, 401, 'Account is temporarily locked');
     }
-    
+
     req.admin = admin;
     next();
   } catch (error) {
-    if (error.name === 'JsonWebTokenError') {
-      return sendError(res, 401, 'Invalid token');
-    }
     if (error.name === 'TokenExpiredError') {
       return sendError(res, 401, 'Token expired');
     }
-    return sendError(res, 500, 'Token verification failed', error.message);
+    return sendError(res, 401, 'Invalid token');
   }
+};
+
+/**
+ * Require authentication for any request that is not a read (GET/HEAD/OPTIONS).
+ * Used for content routers whose GET endpoints power the public site.
+ */
+const requireAuthForWrites = (req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+  return authenticateToken(req, res, next);
 };
 
 /**
@@ -61,11 +73,11 @@ const requirePermission = (permission) => {
     if (!req.admin) {
       return sendError(res, 401, 'Authentication required');
     }
-    
+
     if (!req.admin.hasPermission(permission)) {
       return sendError(res, 403, `Permission denied: ${permission} required`);
     }
-    
+
     next();
   };
 };
@@ -75,47 +87,51 @@ const requirePermission = (permission) => {
  */
 const requireRole = (roles) => {
   const allowedRoles = Array.isArray(roles) ? roles : [roles];
-  
+
   return (req, res, next) => {
     if (!req.admin) {
       return sendError(res, 401, 'Authentication required');
     }
-    
+
     if (!allowedRoles.includes(req.admin.role)) {
       return sendError(res, 403, `Access denied: ${allowedRoles.join(' or ')} role required`);
     }
-    
+
     next();
   };
 };
 
+const limiterResponse = (message) => (req, res) => sendError(res, 429, message);
+
 /**
- * Rate limiting for login attempts
+ * Per-IP rate limit for login attempts (cannot be bypassed by dropping cookies).
  */
-const loginRateLimit = (req, res, next) => {
-  // Simple in-memory rate limiting (in production, use Redis)
-  const attempts = req.session?.loginAttempts || 0;
-  const lastAttempt = req.session?.lastLoginAttempt || 0;
-  const now = Date.now();
-  
-  // Reset attempts after 15 minutes
-  if (now - lastAttempt > 15 * 60 * 1000) {
-    if (req.session) {
-      req.session.loginAttempts = 0;
-    }
-  }
-  
-  if (attempts >= 10) {
-    return sendError(res, 429, 'Too many login attempts. Please try again later.');
-  }
-  
-  next();
-};
+const loginRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  handler: limiterResponse('Too many login attempts. Please try again later.'),
+});
+
+/**
+ * Per-IP rate limit for public form submissions (contact form, checkout).
+ */
+const publicSubmitRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  handler: limiterResponse('Too many requests. Please try again later.'),
+});
 
 module.exports = {
   generateToken,
   authenticateToken,
+  requireAuthForWrites,
   requirePermission,
   requireRole,
-  loginRateLimit
+  loginRateLimit,
+  publicSubmitRateLimit,
 };

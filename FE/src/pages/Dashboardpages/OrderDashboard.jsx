@@ -119,6 +119,11 @@ export default function OrderDashboard() {
   const [q, setQ] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
 
+  const authHeaders = (extra = {}) => {
+    const token = localStorage.getItem('token')
+    return token ? { ...extra, Authorization: `Bearer ${token}` } : extra
+  }
+
   const API_BASE = useMemo(() => {
     return (import.meta.env?.VITE_API_URL
       ? import.meta.env.VITE_API_URL.replace(/\/?$/, '/')
@@ -147,7 +152,7 @@ export default function OrderDashboard() {
   const loadOrders = async () => {
     setLoading(true); setError(null)
     try {
-      const res = await fetch(`${API_BASE}orders`)
+      const res = await fetch(`${API_BASE}orders`, { headers: authHeaders(), cache: 'no-store' })
       const data = await res.json()
       if (!res.ok || !data?.success) throw new Error(data?.message || 'Failed to fetch orders')
       const list = Array.isArray(data.data) ? data.data : []
@@ -195,7 +200,7 @@ export default function OrderDashboard() {
     try {
       const res = await fetch(`${API_BASE}orders/${id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status: next }),
       })
       if (!res.ok) throw new Error('Failed to update status')
@@ -209,7 +214,7 @@ export default function OrderDashboard() {
   const openDetails = async (id) => {
     setViewingId(id); setViewData(null); setViewLoading(true)
     try {
-      const res = await fetch(`${API_BASE}orders/${id}`)
+      const res = await fetch(`${API_BASE}orders/${id}`, { headers: authHeaders(), cache: 'no-store' })
       const data = await res.json()
       if (!res.ok) throw new Error(data?.message || 'Failed to load order')
 
@@ -232,7 +237,7 @@ export default function OrderDashboard() {
     const prev = orders
     setOrders((o) => o.filter((r) => r.id !== id))
     try {
-      const res = await fetch(`${API_BASE}orders/${id}`, { method: 'DELETE' })
+      const res = await fetch(`${API_BASE}orders/${id}`, { method: 'DELETE', headers: authHeaders() })
       const body = await res.json().catch(() => ({}))
       if (!res.ok || body?.success === false) throw new Error(body?.message || 'Failed to delete')
       if (viewingId === id) closeDetails()

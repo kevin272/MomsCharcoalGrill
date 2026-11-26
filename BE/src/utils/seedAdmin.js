@@ -2,24 +2,55 @@ const mongoose = require('mongoose');
 const Admin = require("../models/admin")
 require('dotenv').config();
 
+const bcrypt = require('bcryptjs');
+
+// Passwords that were shipped in this repo and must never be used in production
+const KNOWN_DEFAULT_PASSWORDS = ['admin123456'];
+
 /**
- * Create default super admin account
+ * Create the initial super admin from environment variables.
+ * Requires SEED_ADMIN_USERNAME, SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD.
+ * Nothing is created (and no credentials are logged) if they are missing.
  */
 const createDefaultAdmin = async () => {
   try {
-    // Check if any super-admin exists
     const existingSuperAdmin = await Admin.findOne({ role: 'super-admin' });
-    
+
     if (existingSuperAdmin) {
-      console.log('✅ Super admin already exists');
+      for (const pw of KNOWN_DEFAULT_PASSWORDS) {
+        if (await bcrypt.compare(pw, existingSuperAdmin.password)) {
+          console.error(
+            `🚨 SECURITY: super admin "${existingSuperAdmin.username}" still uses a ` +
+            'publicly known default password. Change it immediately.'
+          );
+        }
+      }
       return;
     }
-    
-    // Create default super admin
+
+    const {
+      SEED_ADMIN_USERNAME: username,
+      SEED_ADMIN_EMAIL: email,
+      SEED_ADMIN_PASSWORD: password,
+    } = process.env;
+
+    if (!username || !email || !password) {
+      console.warn(
+        '⚠️  No super admin exists. Set SEED_ADMIN_USERNAME, SEED_ADMIN_EMAIL and ' +
+        'SEED_ADMIN_PASSWORD to create one, then remove them from the environment.'
+      );
+      return;
+    }
+
+    if (password.length < 12 || KNOWN_DEFAULT_PASSWORDS.includes(password)) {
+      console.error('❌ SEED_ADMIN_PASSWORD must be at least 12 characters and not a default password.');
+      return;
+    }
+
     const defaultAdmin = new Admin({
-      username: 'superadmin',
-      email: 'admin@company.com',
-      password: 'admin123456', // Change this in production!
+      username,
+      email,
+      password,
       firstName: 'Super',
       lastName: 'Admin',
       role: 'super-admin',
@@ -31,18 +62,13 @@ const createDefaultAdmin = async () => {
         'manage-careers',
         'manage-contacts',
         'manage-admins',
+        'manage-messages',
         'view-analytics'
       ]
     });
-    
+
     await defaultAdmin.save();
-    
-    console.log('✅ Default super admin created successfully');
-    console.log('📧 Email: admin@company.com');
-    console.log('👤 Username: superadmin');
-    console.log('🔑 Password: admin123456');
-    console.log('⚠️  IMPORTANT: Change the default password after first login!');
-    
+    console.log(`✅ Super admin "${username}" created from environment variables.`);
   } catch (error) {
     console.error('❌ Error creating default admin:', error.message);
   }

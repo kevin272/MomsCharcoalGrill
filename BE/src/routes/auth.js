@@ -4,64 +4,40 @@ const Admin = require('../models/admin');
 const { generateToken, authenticateToken, loginRateLimit } = require('../middlewares/auth');
 const { sendResponse, sendError, validateRequiredFields } = require('../utils/response');
 
+const MIN_PASSWORD_LENGTH = 10;
+
 // Admin login
 router.post('/login', loginRateLimit, async (req, res) => {
   try {
-    const { username, password } = req.body;
-    
-    // Validate required fields
-    const validation = validateRequiredFields(req.body, ['username', 'password']);
-    if (!validation.isValid) {
-      return sendError(res, 400, 'Missing required fields', validation.missingFields);
+    const { username, password } = req.body || {};
+
+    // Reject non-strings (e.g. {"$ne": null}) to rule out NoSQL operator injection
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
+      return sendError(res, 400, 'Username and password are required');
     }
-    
-    // Find admin by username or email
-    const admin = await Admin.findOne({
-      $or: [
-        { username: username.toLowerCase() },
-        { email: username.toLowerCase() }
-      ]
-    });
-    
-    if (!admin) {
-      // Track failed attempt
-      if (req.session) {
-        req.session.loginAttempts = (req.session.loginAttempts || 0) + 1;
-        req.session.lastLoginAttempt = Date.now();
-      }
+
+    const login = username.trim().toLowerCase();
+    const admin = await Admin.findOne({ $or: [{ username: login }, { email: login }] });
+
+    // Same response for unknown user, deactivated account and wrong password
+    if (!admin || !admin.isActive) {
       return sendError(res, 401, 'Invalid credentials');
     }
-    
-    if (!admin.isActive) {
-      return sendError(res, 401, 'Account is deactivated');
-    }
-    
-    // Compare password (this also handles account locking)
+
     try {
       await admin.comparePassword(password);
     } catch (error) {
-      // Track failed attempt
-      if (req.session) {
-        req.session.loginAttempts = (req.session.loginAttempts || 0) + 1;
-        req.session.lastLoginAttempt = Date.now();
-      }
       return sendError(res, 401, error.message);
     }
-    
-    // Generate JWT token
-    const token = generateToken(admin._id);
-    
-    // Reset login attempts on successful login
-    if (req.session) {
-      req.session.loginAttempts = 0;
-    }
-    
+
+    const token = generateToken(admin);
+
     sendResponse(res, {
       token,
       admin: admin.toSafeObject(),
-      expiresIn: process.env.JWT_EXPIRES_IN || '24h'
+      expiresIn: process.env.JWT_EXPIRES_IN || '8h'
     }, 'Login successful');
-    
+
   } catch (error) {
     sendError(res, 500, 'Login failed', error.message);
   }
@@ -111,8 +87,8 @@ router.put('/change-password', authenticateToken, async (req, res) => {
       return sendError(res, 400, 'Missing required fields', validation.missingFields);
     }
     
-    if (newPassword.length < 6) {
-      return sendError(res, 400, 'New password must be at least 6 characters long');
+    if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH) {
+      return sendError(res, 400, `New password must be at least ${MIN_PASSWORD_LENGTH} characters long`);
     }
     
     const admin = await Admin.findById(req.admin._id);
@@ -124,11 +100,12 @@ router.put('/change-password', authenticateToken, async (req, res) => {
       return sendError(res, 401, 'Current password is incorrect');
     }
     
-    // Update password
+    // Update password and revoke all existing tokens
     admin.password = newPassword;
+    admin.tokenVersion = (admin.tokenVersion || 0) + 1;
     await admin.save();
-    
-    sendResponse(res, null, 'Password changed successfully');
+
+    sendResponse(res, { token: generateToken(admin) }, 'Password changed successfully');
   } catch (error) {
     sendError(res, 500, 'Error changing password', error.message);
   }
@@ -137,8 +114,8 @@ router.put('/change-password', authenticateToken, async (req, res) => {
 // Logout (client-side token removal, but we can track it)
 router.post('/logout', authenticateToken, async (req, res) => {
   try {
-    // In a more sophisticated setup, you might want to blacklist the token
-    // For now, we'll just send a success response
+    // Revoke every token issued to this admin
+    await Admin.updateOne({ _id: req.admin._id }, { $inc: { tokenVersion: 1 } });
     sendResponse(res, null, 'Logged out successfully');
   } catch (error) {
     sendError(res, 500, 'Error during logout', error.message);

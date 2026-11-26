@@ -1,6 +1,7 @@
 import { Disclosure, DisclosureButton, DisclosurePanel } from '@headlessui/react'
 import { Bars3Icon, XMarkIcon } from '@heroicons/react/24/outline'
 import { NavLink, useNavigate } from 'react-router-dom'
+import axiosInstance from '../../config/axios.config'
 
 const NAV = [
   { name: 'Admin', href: '/admin' },
@@ -18,7 +19,12 @@ const NAV = [
 
 export default function AdminHeader() {
   const navigate = useNavigate()
-  const signOut = () => { localStorage.removeItem('token'); navigate('/login', { replace: true }) }
+  const signOut = async () => {
+    // Revoke the token server-side so a stolen copy stops working
+    try { await axiosInstance.post('/auth/logout') } catch { /* ignore */ }
+    localStorage.removeItem('token')
+    navigate('/login', { replace: true })
+  }
 
   const linkBase = 'admin-header__link'
   const activeClass = 'admin-header__link admin-header__link--active'

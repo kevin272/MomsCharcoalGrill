@@ -51,8 +51,11 @@ router.post('/', authenticateToken, requireRole('super-admin'), async (req, res)
       return sendError(res, 400, 'Missing required fields', validation.missingFields);
     }
     
-    if (password.length < 6) {
-      return sendError(res, 400, 'Password must be at least 6 characters long');
+    if (typeof password !== 'string' || password.length < 10) {
+      return sendError(res, 400, 'Password must be at least 10 characters long');
+    }
+    if (typeof username !== 'string' || typeof email !== 'string') {
+      return sendError(res, 400, 'Invalid username or email');
     }
     
     // Check if username or email already exists
@@ -116,8 +119,8 @@ router.put('/:id/reset-password', authenticateToken, requireRole('super-admin'),
   try {
     const { newPassword } = req.body;
     
-    if (!newPassword || newPassword.length < 6) {
-      return sendError(res, 400, 'New password must be at least 6 characters long');
+    if (typeof newPassword !== 'string' || newPassword.length < 10) {
+      return sendError(res, 400, 'New password must be at least 10 characters long');
     }
     
     const admin = await Admin.findById(req.params.id);
@@ -128,6 +131,7 @@ router.put('/:id/reset-password', authenticateToken, requireRole('super-admin'),
     admin.password = newPassword;
     admin.loginAttempts = 0;
     admin.lockUntil = undefined;
+    admin.tokenVersion = (admin.tokenVersion || 0) + 1; // log out existing sessions
     await admin.save();
     
     sendResponse(res, null, 'Password reset successfully');
